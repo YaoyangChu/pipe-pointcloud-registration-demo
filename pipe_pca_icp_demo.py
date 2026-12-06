@@ -3,8 +3,8 @@
 流程：生成模拟空间弯管点云 -> 施加大位姿偏差与噪声 -> PCA 粗对准（含4方向消歧） -> ICP 精对准（对比点到点与点到面）
 
 运行方式：
-    .venv/bin/python pipe_pca_icp_demo.py           # 弹出交互式 3D 窗口（推荐）
-    .venv/bin/python pipe_pca_icp_demo.py --no-gui  # 仅在终端输出计算与精度对比结果
+    .venv/bin/python pipe_pca_icp_demo.py           # 弹出交互式 3D 窗口并生成 HTML
+    .venv/bin/python pipe_pca_icp_demo.py --no-gui  # 仅在终端输出计算结果并生成 HTML
 """
 
 import argparse
@@ -53,10 +53,13 @@ def sample_elbow_90deg(center, radius_pipe, radius_bend, n_arc, n_theta):
 
     pts = []
     for phi in phis:
-        # 弯头中心线上的点与局部法向
-        c = np.array([center[0] + radius_bend * np.cos(phi),
-                      center[1] + radius_bend * np.sin(phi),
-                      center[2]])
+        c = np.array(
+            [
+                center[0] + radius_bend * np.cos(phi),
+                center[1] + radius_bend * np.sin(phi),
+                center[2],
+            ]
+        )
         radial = np.array([np.cos(phi), np.sin(phi), 0.0])
         z_dir = np.array([0.0, 0.0, 1.0])
 
@@ -92,14 +95,10 @@ def create_pipe_point_cloud():
     r_pipe = 30.0
     r_bend = 80.0
 
-    # 直管段 1：沿 Y 轴负方向延伸（从 y=0 到 y=-260，x=r_bend）
     seg1 = sample_cylinder_segment([r_bend, -260.0, 0.0], [r_bend, 0.0, 0.0], r_pipe, 65, 56)
-    # 90° 弯头：圆心在 (0, 0, 0)，连接 (r_bend, 0, 0) 到 (0, r_bend, 0)
     elbow = sample_elbow_90deg([0.0, 0.0, 0.0], r_pipe, r_bend, 30, 56)
-    # 直管段 2：沿 X 轴负方向延伸（从 x=0 到 x=-160，y=r_bend）
     seg2 = sample_cylinder_segment([0.0, r_bend, 0.0], [-160.0, r_bend, 0.0], r_pipe, 42, 56)
 
-    # 两端法兰盘端面（提供明显的轴向和端面特征）
     flange1 = sample_flange_ring([r_bend, -260.0, 0.0], [0.0, -1.0, 0.0], r_pipe, r_pipe + 18.0)
     flange2 = sample_flange_ring([-160.0, r_bend, 0.0], [-1.0, 0.0, 0.0], r_pipe, r_pipe + 18.0)
 
@@ -137,35 +136,23 @@ def compute_pose_error(T_est, T_gt):
 # 3. 阶段一：PCA 粗对准（手写核心步骤 + 4 种右手系符号消歧）
 # ==============================================================================
 def pca_frame(points):
-    """
-    计算点云的质心与 PCA 主轴坐标系（按特征值降序排列，保证右手系 det=+1）
-    返回：
-        centroid: (3,) 质心
-        axes:     (3, 3) 列向量依次为第1、第2、第3主轴
-        eigvals:  (3,) 从大到小的特征值
-    """
+    """计算点云质心与 PCA 主轴坐标系（特征值降序，保证右手系 det=+1）"""
     centroid = points.mean(axis=0)
     centered = points - centroid
     cov = (centered.T @ centered) / len(points)
 
-    # 对称矩阵特征值分解（eigh 返回升序，翻转成降序）
     eigvals, eigvecs = np.linalg.eigh(cov)
     order = np.argsort(eigvals)[::-1]
     eigvals = eigvals[order]
     axes = eigvecs[:, order]
 
-    # 强制保证右手坐标系（行列式为 +1，避免出现镜像翻转）
     if np.linalg.det(axes) < 0:
         axes[:, 2] *= -1.0
     return centroid, axes, eigvals
 
 
 def pca_coarse_registration(source_pcd, target_pcd):
-    """
-    基于 PCA 的粗对准：
-    由于特征向量有正负号歧义（v 与 -v 数学等价），
-    满足右手系（det=+1）的合法符号组合一共有 4 种，我们全部尝试并选最近点平均距离最小的一组。
-    """
+    """基于 PCA 的粗对准，遍历 4 组右手系正交符号组合消除 180° 翻转歧义"""
     src_pts = np.asarray(source_pcd.points)
     tgt_pts = np.asarray(target_pcd.points)
 
@@ -175,7 +162,6 @@ def pca_coarse_registration(source_pcd, target_pcd):
     print(f"  [PCA 信息] 源点云特征值: {np.round(eig_src, 1)}")
     print(f"  [PCA 信息] 目标点云特征值: {np.round(eig_tgt, 1)}")
 
-    # 4 种保持右手定则（det=+1）的主轴符号翻转组合
     sign_candidates = [
         np.diag([1.0, 1.0, 1.0]),
         np.diag([1.0, -1.0, -1.0]),
@@ -194,7 +180,6 @@ def pca_coarse_registration(source_pcd, target_pcd):
         T[:3, :3] = R
         T[:3, 3] = t
 
-        # 将源点云按候选矩阵变换后，计算到目标点云的平均最近点距离
         tmp = copy.deepcopy(source_pcd)
         tmp.transform(T)
         dists = np.asarray(tmp.compute_point_cloud_distance(target_pcd))
@@ -211,19 +196,17 @@ def pca_coarse_registration(source_pcd, target_pcd):
 
 
 # ==============================================================================
-# 4. 3D 可视化窗口封装
+# 4. 3D 可视化窗口 & v2 精密单屏工作台 HTML 导出
 # ==============================================================================
 def visualize_step(source_pcd, target_pcd, transform, window_title):
-    """在 3D 窗口中显示目标点云（蓝色）与变换后的源点云（橙色）"""
+    """在 Open3D 原生 3D 窗口中显示目标点云（蓝色）与变换后的源点云（橙色）"""
     src_vis = copy.deepcopy(source_pcd)
     tgt_vis = copy.deepcopy(target_pcd)
     src_vis.transform(transform)
 
-    # 橙色 = 实测源管道，蓝色 = 标准目标管道
     src_vis.paint_uniform_color([1.0, 0.55, 0.1])
     tgt_vis.paint_uniform_color([0.1, 0.55, 0.95])
 
-    # 添加世界坐标系坐标轴（红=X, 绿=Y, 蓝=Z，长度 100 mm）
     axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=100.0, origin=[0, 0, 0])
 
     print(f"\n>>> 正在打开 3D 窗口：{window_title}")
@@ -238,12 +221,12 @@ def visualize_step(source_pcd, target_pcd, transform, window_title):
 
 def export_interactive_html(source_pcd, target_pcd, stages, meta_info, output_path):
     """
-    导出高颜值、完全离线可用的现代工业 3D 交互式网页：
-    - 深色精密测量风格 + 玻璃拟态数据仪表盘
-    - 支持一键切换各配准阶段（自动锁定相机视角，拉近管口也能丝滑对比）
-    - 支持自动播放演示、快捷三视图、点大小调节、显隐开关、4x4 变换矩阵查看
+    导出 v2 精密单屏工作台式离线 3D HTML：
+    - 顶栏集成 5 步阶段切换与播放控制，彻底消除对 3D 视口的悬浮遮挡
+    - 右侧采用单一精密检查器表面，核心指标与算法对比表一屏完整呈现，免滚动查看
+    - 4x4 刚体变换矩阵收纳于原生 <details> 折叠区（支持平滑展开与一键复制）
+    - 图层开关、点云规模、点径与标准视角合并至底部极简工程 Dock，支持键盘 ←/→ 与 Space 控制
     """
-    # 为了让浏览器拖动极其流畅，对显示点云做轻量抽样并保留 2 位小数压缩体积
     tgt_pts = np.round(np.asarray(target_pcd.points)[::2], 2)
     src_raw = np.asarray(source_pcd.points)[::2]
     src_h = np.hstack([src_raw, np.ones((len(src_raw), 1))])
@@ -259,9 +242,10 @@ def export_interactive_html(source_pcd, target_pcd, stages, meta_info, output_pa
                 "short_label": st["short_label"],
                 "title": st["title"],
                 "status_text": st["status_text"],
-                "status_type": st["status_type"],  # danger | warn | success
+                "status_type": st["status_type"],
                 "explain": st["explain"],
                 "rot_err": st["rot_err"],
+                "rot_val": float(st["rot_val"]),
                 "trans_err": st["trans_err"],
                 "rmse": st["rmse"],
                 "time_ms": st["time_ms"],
@@ -288,524 +272,613 @@ def export_interactive_html(source_pcd, target_pcd, stages, meta_info, output_pa
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>空间管道点云对接 3D 可视化仿真系统 · PCA + ICP</title>
+  <title>空间管道点云对接 · 3D 可视化仿真工作台</title>
   <script>__PLOTLY_JS__</script>
   <style>
     :root {
-      --bg-base: #070b14;
-      --bg-elevated: rgba(15, 23, 42, 0.78);
-      --bg-card: rgba(30, 41, 59, 0.48);
-      --bg-card-hover: rgba(51, 65, 85, 0.52);
-      --border: rgba(148, 163, 184, 0.16);
-      --border-strong: rgba(56, 189, 248, 0.45);
+      --bg-canvas: #090d16;
+      --bg-bar: #0c1220;
+      --bg-inspector: #0f1626;
+      --bg-subtle: rgba(148, 163, 184, 0.08);
+      --bg-hover: rgba(148, 163, 184, 0.14);
+      --border: rgba(148, 163, 184, 0.14);
+      --border-strong: rgba(148, 163, 184, 0.28);
       --text-primary: #f1f5f9;
       --text-secondary: #94a3b8;
       --text-muted: #64748b;
-      --accent-blue: #38bdf8;
-      --accent-orange: #fb923c;
-      --accent-green: #34d399;
-      --accent-amber: #fbbf24;
-      --accent-red: #f87171;
-      --radius-lg: 16px;
-      --radius-md: 12px;
-      --radius-sm: 8px;
-      --shadow-glow: 0 20px 50px rgba(0, 0, 0, 0.45);
+      --blue: #38bdf8;
+      --orange: #fb923c;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --radius: 8px;
+      --mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
 
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC",
-                   "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
-      background:
-        radial-gradient(ellipse 80% 50% at 20% 0%, rgba(56, 189, 248, 0.10), transparent 60%),
-        radial-gradient(ellipse 60% 45% at 85% 100%, rgba(251, 146, 60, 0.08), transparent 60%),
-        var(--bg-base);
+    html, body {
+      height: 100%;
+      background: var(--bg-canvas);
       color: var(--text-primary);
-      height: 100vh;
-      overflow: hidden;
-      display: flex;
-      flex-direction: column;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+                   "Microsoft YaHei", "Segoe UI", sans-serif;
+      -webkit-font-smoothing: antialiased;
     }
 
-    /* 顶部导航栏 */
+    body {
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    /* 紧凑单行顶栏（高度 52px，不占用 3D 画布空间） */
     .topbar {
-      height: 62px;
-      padding: 0 22px;
+      height: 52px;
+      padding: 0 16px;
+      background: var(--bg-bar);
+      border-bottom: 1px solid var(--border);
       display: flex;
       align-items: center;
       justify-content: space-between;
-      border-bottom: 1px solid var(--border);
-      background: rgba(9, 14, 26, 0.85);
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
+      gap: 14px;
       flex-shrink: 0;
-      z-index: 20;
     }
 
     .brand {
       display: flex;
-      align-items: center;
-      gap: 12px;
+      align-items: baseline;
+      gap: 8px;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
 
-    .brand-icon {
-      width: 36px;
-      height: 36px;
-      border-radius: 10px;
-      background: linear-gradient(135deg, rgba(56, 189, 248, 0.22), rgba(251, 146, 60, 0.22));
-      border: 1px solid rgba(56, 189, 248, 0.35);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      box-shadow: 0 0 18px rgba(56, 189, 248, 0.18);
-    }
-
-    .brand-title {
-      font-size: 16px;
+    .brand h1 {
+      font-size: 14.5px;
       font-weight: 600;
-      letter-spacing: 0.3px;
       color: #f8fafc;
-      line-height: 1.25;
+      letter-spacing: 0.2px;
     }
 
-    .brand-sub {
-      font-size: 12px;
-      color: var(--text-secondary);
+    .brand span {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      font-family: var(--mono);
     }
 
-    .meta-pills {
+    /* 5 步阶段切换条（固定在顶栏中央，绝不遮挡 3D 管道） */
+    .stepper {
       display: flex;
       align-items: center;
-      gap: 10px;
-    }
-
-    .pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 5px 11px;
-      border-radius: 999px;
-      font-size: 12px;
-      color: #cbd5e1;
-      background: rgba(30, 41, 59, 0.65);
+      gap: 3px;
+      padding: 3px;
+      border-radius: 9px;
+      background: rgba(15, 23, 42, 0.9);
       border: 1px solid var(--border);
-      font-variant-numeric: tabular-nums;
+      overflow-x: auto;
+      scrollbar-width: none;
     }
-
-    .dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      display: inline-block;
-    }
-    .dot.blue { background: var(--accent-blue); box-shadow: 0 0 8px var(--accent-blue); }
-    .dot.orange { background: var(--accent-orange); box-shadow: 0 0 8px var(--accent-orange); }
-    .dot.purple { background: #a78bfa; box-shadow: 0 0 8px #a78bfa; }
-
-    /* 主工作区 */
-    .workspace {
-      flex: 1;
-      display: grid;
-      grid-template-columns: 1fr 400px;
-      gap: 16px;
-      padding: 16px 18px 18px;
-      min-height: 0;
-    }
-
-    /* 左侧 3D 视口卡片 */
-    .viewport-card {
-      position: relative;
-      background: linear-gradient(180deg, rgba(15, 23, 42, 0.65), rgba(9, 14, 26, 0.92));
-      border: 1px solid var(--border);
-      border-radius: var(--radius-lg);
-      box-shadow: var(--shadow-glow);
-      overflow: hidden;
-      display: flex;
-      flex-direction: column;
-      min-height: 0;
-    }
-
-    /* 顶部悬浮阶段切换条 */
-    .stepper-bar {
-      position: absolute;
-      top: 14px;
-      left: 14px;
-      right: 14px;
-      z-index: 10;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      pointer-events: none;
-    }
-
-    .stepper-group {
-      display: flex;
-      align-items: center;
-      gap: 4px;
-      padding: 4px;
-      border-radius: 12px;
-      background: rgba(10, 16, 30, 0.82);
-      border: 1px solid var(--border);
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
-      pointer-events: auto;
-      flex-wrap: wrap;
-    }
+    .stepper::-webkit-scrollbar { display: none; }
 
     .step-btn {
       appearance: none;
       border: 1px solid transparent;
       background: transparent;
       color: var(--text-secondary);
-      padding: 7px 12px;
-      border-radius: 8px;
-      font-size: 12.5px;
+      padding: 5px 10px;
+      border-radius: 6px;
+      font-size: 12px;
       font-weight: 500;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      transition: all 0.18s ease;
+      gap: 5px;
       white-space: nowrap;
+      transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
     }
 
     .step-btn:hover {
       color: var(--text-primary);
-      background: rgba(148, 163, 184, 0.12);
+      background: var(--bg-subtle);
+    }
+
+    .step-btn:focus-visible,
+    .icon-btn:focus-visible,
+    .dock-btn:focus-visible,
+    .copy-btn:focus-visible,
+    summary:focus-visible {
+      outline: 2px solid var(--blue);
+      outline-offset: 1px;
     }
 
     .step-btn.active {
       color: #ffffff;
-      background: linear-gradient(135deg, rgba(56, 189, 248, 0.25), rgba(59, 130, 246, 0.35));
-      border-color: rgba(56, 189, 248, 0.55);
-      box-shadow: 0 2px 12px rgba(56, 189, 248, 0.22);
+      background: rgba(56, 189, 248, 0.18);
+      border-color: rgba(56, 189, 248, 0.45);
     }
-
     .step-btn.active.is-danger {
-      background: linear-gradient(135deg, rgba(248, 113, 113, 0.24), rgba(239, 68, 68, 0.32));
-      border-color: rgba(248, 113, 113, 0.55);
-      box-shadow: 0 2px 12px rgba(248, 113, 113, 0.2);
+      background: rgba(248, 113, 113, 0.16);
+      border-color: rgba(248, 113, 113, 0.45);
     }
-
+    .step-btn.active.is-warn {
+      background: rgba(251, 191, 36, 0.16);
+      border-color: rgba(251, 191, 36, 0.45);
+    }
     .step-btn.active.is-success {
-      background: linear-gradient(135deg, rgba(52, 211, 153, 0.22), rgba(16, 185, 129, 0.32));
-      border-color: rgba(52, 211, 153, 0.55);
-      box-shadow: 0 2px 12px rgba(52, 211, 153, 0.2);
+      background: rgba(52, 211, 153, 0.16);
+      border-color: rgba(52, 211, 153, 0.45);
     }
 
     .step-num {
-      font-size: 11px;
-      font-weight: 700;
-      opacity: 0.75;
-      font-variant-numeric: tabular-nums;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      opacity: 0.7;
     }
 
-    .play-btn {
+    .playback-controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .icon-btn {
       appearance: none;
-      pointer-events: auto;
-      border: 1px solid rgba(56, 189, 248, 0.45);
-      background: rgba(14, 165, 233, 0.18);
-      color: #e0f2fe;
-      padding: 8px 14px;
-      border-radius: 10px;
-      font-size: 12.5px;
-      font-weight: 600;
+      height: 30px;
+      min-width: 30px;
+      padding: 0 8px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--text-primary);
+      font-size: 12px;
+      font-weight: 500;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      backdrop-filter: blur(12px);
-      transition: all 0.18s ease;
+      justify-content: center;
+      gap: 5px;
       white-space: nowrap;
+      transition: background-color 0.15s ease, border-color 0.15s ease;
     }
 
-    .play-btn:hover {
-      background: rgba(14, 165, 233, 0.32);
-      transform: translateY(-1px);
+    .icon-btn:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
     }
 
-    .play-btn.playing {
-      border-color: rgba(251, 146, 60, 0.6);
-      background: rgba(251, 146, 60, 0.22);
+    .icon-btn.playing {
+      border-color: rgba(251, 146, 60, 0.55);
+      background: rgba(251, 146, 60, 0.16);
       color: #ffedd5;
     }
 
-    #plot3d {
-      width: 100%;
-      height: 100%;
+    /* 主工作区：左侧全幅 3D 视口 + 右侧单一表面精密面板 */
+    .workspace {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1fr 376px;
+      min-height: 0;
     }
 
-    /* 视口底部悬浮工具栏 */
-    .viewport-footer {
-      position: absolute;
-      bottom: 14px;
-      left: 14px;
-      right: 14px;
-      z-index: 10;
+    .canvas-pane {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+      background: var(--bg-canvas);
+      border-right: 1px solid var(--border);
+    }
+
+    #plot3d {
+      flex: 1;
+      width: 100%;
+      min-height: 0;
+    }
+
+    /* 底部极薄工程 Dock（合并图例、开关、点径与视角，无重复元素） */
+    .canvas-dock {
+      min-height: 42px;
+      padding: 6px 14px;
+      background: var(--bg-bar);
+      border-top: 1px solid var(--border);
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      pointer-events: none;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+
+    .dock-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
       flex-wrap: wrap;
     }
 
-    .hud-bar {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 6px 10px;
-      border-radius: 10px;
-      background: rgba(10, 16, 30, 0.80);
-      border: 1px solid var(--border);
-      backdrop-filter: blur(12px);
-      pointer-events: auto;
-      font-size: 12px;
-      color: var(--text-secondary);
-    }
-
-    .hud-btn {
+    .dock-btn {
       appearance: none;
-      border: 1px solid rgba(148, 163, 184, 0.2);
-      background: rgba(30, 41, 59, 0.55);
-      color: #cbd5e1;
-      padding: 4px 9px;
+      height: 28px;
+      padding: 0 9px;
       border-radius: 6px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--text-secondary);
       font-size: 11.5px;
       cursor: pointer;
-      transition: all 0.15s ease;
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-    }
-
-    .hud-btn:hover {
-      background: rgba(51, 65, 85, 0.85);
-      color: #fff;
-    }
-
-    .hud-btn.on {
-      border-color: rgba(56, 189, 248, 0.45);
-      color: #e0f2fe;
-      background: rgba(56, 189, 248, 0.14);
-    }
-
-    .hud-btn.off {
-      opacity: 0.45;
-      text-decoration: line-through;
-    }
-
-    .slider-wrap {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      padding-left: 4px;
-      border-left: 1px solid var(--border);
+      font-variant-numeric: tabular-nums;
+      transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    }
+
+    .dock-btn:hover {
+      background: var(--bg-subtle);
+      color: var(--text-primary);
+    }
+
+    .dock-btn.on {
+      color: var(--text-primary);
+      background: rgba(148, 163, 184, 0.10);
+      border-color: var(--border-strong);
+    }
+
+    .dock-btn.off {
+      opacity: 0.42;
+    }
+
+    .swatch {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .swatch.blue { background: var(--blue); }
+    .swatch.orange { background: var(--orange); }
+
+    .dock-meta {
+      color: var(--text-muted);
+      font-size: 11px;
+    }
+
+    .dock-divider {
+      width: 1px;
+      height: 16px;
+      background: var(--border);
+      margin: 0 2px;
+    }
+
+    .size-control {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
     }
 
     input[type="range"] {
-      width: 68px;
-      accent-color: var(--accent-blue);
+      width: 64px;
+      accent-color: var(--blue);
       cursor: pointer;
     }
 
-    /* 右侧数据面板 */
-    .sidebar {
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-      min-height: 0;
-      overflow-y: auto;
-      padding-right: 2px;
+    .hint-text {
+      font-size: 11px;
+      color: var(--text-muted);
+      white-space: nowrap;
     }
 
-    .sidebar::-webkit-scrollbar { width: 5px; }
-    .sidebar::-webkit-scrollbar-thumb {
-      background: rgba(148, 163, 184, 0.22);
+    /* 右侧单一表面精密检查器（一屏完整呈现，免滚动） */
+    .inspector {
+      background: var(--bg-inspector);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow-y: auto;
+    }
+
+    .inspector::-webkit-scrollbar { width: 5px; }
+    .inspector::-webkit-scrollbar-thumb {
+      background: rgba(148, 163, 184, 0.2);
       border-radius: 99px;
     }
 
-    .panel {
-      background: var(--bg-elevated);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-lg);
-      padding: 15px 16px;
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
-      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+    .section {
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border);
     }
 
-    .panel-header {
+    .section:last-child {
+      border-bottom: none;
+    }
+
+    .section-head {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin-bottom: 10px;
+      margin-bottom: 8px;
+      gap: 8px;
     }
 
-    .panel-label {
-      font-size: 11.5px;
+    .section-label {
+      font-size: 11px;
       font-weight: 600;
+      letter-spacing: 0.6px;
       text-transform: uppercase;
-      letter-spacing: 0.9px;
       color: var(--text-muted);
     }
 
-    .badge {
-      font-size: 11.5px;
+    .status-tag {
+      font-size: 11px;
       font-weight: 600;
-      padding: 3px 9px;
+      padding: 2px 8px;
       border-radius: 999px;
       border: 1px solid transparent;
     }
-
-    .badge.danger {
+    .status-tag.danger {
       color: #fecaca;
-      background: rgba(239, 68, 68, 0.16);
-      border-color: rgba(248, 113, 113, 0.4);
+      background: rgba(248, 113, 113, 0.14);
+      border-color: rgba(248, 113, 113, 0.35);
     }
-    .badge.warn {
+    .status-tag.warn {
       color: #fde68a;
-      background: rgba(245, 158, 11, 0.16);
-      border-color: rgba(251, 191, 36, 0.4);
+      background: rgba(251, 191, 36, 0.14);
+      border-color: rgba(251, 191, 36, 0.35);
     }
-    .badge.success {
+    .status-tag.success {
       color: #a7f3d0;
-      background: rgba(16, 185, 129, 0.16);
-      border-color: rgba(52, 211, 153, 0.4);
+      background: rgba(52, 211, 153, 0.14);
+      border-color: rgba(52, 211, 153, 0.35);
     }
 
     .stage-title {
-      font-size: 16px;
+      font-size: 15px;
       font-weight: 600;
       color: #f8fafc;
       margin-bottom: 6px;
     }
 
     .stage-desc {
-      font-size: 13px;
-      line-height: 1.62;
-      color: #cbd5e1;
+      font-size: 12.5px;
+      line-height: 1.58;
+      color: var(--text-secondary);
     }
 
-    /* 2x2 指标卡片 */
+    /* 2x2 紧凑指标网格（去除冗余卡片边框，用 1px 细网格分隔） */
     .kpi-grid {
       display: grid;
       grid-template-columns: 1fr 1fr;
-      gap: 10px;
-    }
-
-    .kpi-card {
-      background: var(--bg-card);
+      gap: 1px;
+      background: var(--border);
       border: 1px solid var(--border);
-      border-radius: var(--radius-md);
-      padding: 11px 13px;
-      position: relative;
+      border-radius: var(--radius);
       overflow: hidden;
     }
 
-    .kpi-card::before {
-      content: "";
-      position: absolute;
-      left: 0;
-      top: 0;
-      bottom: 0;
-      width: 3px;
-      background: var(--kpi-accent, var(--accent-blue));
+    .kpi-cell {
+      background: #121b2e;
+      padding: 10px 12px;
     }
 
     .kpi-name {
-      font-size: 11.5px;
-      color: var(--text-secondary);
-      margin-bottom: 5px;
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-bottom: 4px;
     }
 
     .kpi-val {
-      font-size: 21px;
-      font-weight: 700;
+      font-size: 19px;
+      font-weight: 650;
       font-variant-numeric: tabular-nums;
       color: #f8fafc;
-      letter-spacing: -0.3px;
+      line-height: 1.2;
     }
+    .kpi-val.danger { color: var(--red); }
+    .kpi-val.warn { color: var(--amber); }
+    .kpi-val.success { color: var(--green); }
 
     .kpi-unit {
-      font-size: 12px;
-      font-weight: 500;
+      font-size: 11.5px;
+      font-weight: 400;
       color: var(--text-secondary);
-      margin-left: 3px;
+      margin-left: 2px;
     }
 
-    /* 算法对比表 */
+    /* 语义化算法对比表（含误差收敛微条） */
+    .table-wrapper {
+      overflow-x: auto;
+      max-inline-size: 100%;
+    }
+
     .cmp-table {
       width: 100%;
-      border-collapse: collapse;
+      border-collapse: separate;
+      border-spacing: 0;
       font-size: 12px;
       font-variant-numeric: tabular-nums;
+    }
+
+    .cmp-table caption {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
     }
 
     .cmp-table th {
-      text-align: right;
       font-weight: 500;
       color: var(--text-muted);
-      padding: 6px 6px 8px;
+      font-size: 11px;
+      padding: 0 6px 7px;
       border-bottom: 1px solid var(--border);
+      text-align: right;
+      white-space: nowrap;
     }
 
-    .cmp-table th:first-child,
-    .cmp-table td:first-child {
+    .cmp-table thead th:first-child {
       text-align: left;
+      padding-left: 4px;
     }
 
     .cmp-table tbody tr {
       cursor: pointer;
-      transition: background 0.15s ease;
-      border-radius: 8px;
+      transition: background-color 0.12s ease;
     }
 
     .cmp-table tbody tr:hover {
-      background: rgba(148, 163, 184, 0.10);
+      background: var(--bg-subtle);
     }
 
     .cmp-table tbody tr.active-row {
-      background: rgba(56, 189, 248, 0.14);
+      background: rgba(56, 189, 248, 0.12);
     }
 
-    .cmp-table td {
-      text-align: right;
-      padding: 8px 6px;
+    .cmp-table tbody th {
+      text-align: left;
+      font-weight: 500;
       color: #cbd5e1;
-      border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+      font-size: 12px;
+      padding: 7px 6px 7px 4px;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.07);
     }
 
+    .cmp-table tbody td {
+      text-align: right;
+      padding: 7px 6px;
+      color: #cbd5e1;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.07);
+      white-space: nowrap;
+    }
+
+    .cmp-table tbody tr.active-row th,
     .cmp-table tbody tr.active-row td {
       color: #ffffff;
       font-weight: 600;
     }
 
-    .row-tag {
-      display: inline-block;
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      margin-right: 6px;
-      vertical-align: middle;
+    .err-bar-track {
+      display: block;
+      height: 3px;
+      width: 100%;
+      background: rgba(148, 163, 184, 0.14);
+      border-radius: 99px;
+      margin-top: 4px;
+      overflow: hidden;
     }
-    .row-tag.danger { background: var(--accent-red); }
-    .row-tag.warn { background: var(--accent-amber); }
-    .row-tag.success { background: var(--accent-green); }
 
-    /* 4x4 矩阵显示 */
-    .matrix-box {
-      background: rgba(7, 11, 20, 0.7);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      padding: 10px 12px;
-      font-family: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    .err-bar-fill {
+      display: block;
+      height: 100%;
+      border-radius: 99px;
+    }
+    .err-bar-fill.danger { background: var(--red); }
+    .err-bar-fill.warn { background: var(--amber); }
+    .err-bar-fill.success { background: var(--green); }
+
+    /* 原生 <details> 折叠区（4x4 刚体变换矩阵，默认收起以保证首屏一屏看全） */
+    details.matrix-disclosure {
+      border-top: none;
+    }
+
+    details.matrix-disclosure summary {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+      user-select: none;
+      padding: 2px 0;
+    }
+
+    details.matrix-disclosure summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .summary-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
       font-size: 11.5px;
-      line-height: 1.75;
+      font-weight: 600;
+      letter-spacing: 0.4px;
+      color: var(--text-secondary);
+    }
+
+    .summary-left::before {
+      content: "";
+      inline-size: 14px;
+      block-size: 14px;
+      flex-shrink: 0;
+      background-color: currentColor;
+      -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='currentColor'%3E%3Cpath fill-rule='evenodd' d='M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z' clip-rule='evenodd'/%3E%3C/svg%3E") no-repeat center / contain;
+      mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='currentColor'%3E%3Cpath fill-rule='evenodd' d='M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z' clip-rule='evenodd'/%3E%3C/svg%3E") no-repeat center / contain;
+      rotate: -90deg;
+    }
+
+    details.matrix-disclosure[open] > summary .summary-left::before {
+      rotate: 0deg;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      .summary-left::before {
+        transition: rotate 0.2s ease;
+      }
+      details.matrix-disclosure::details-content {
+        transition: block-size 0.24s ease-in-out, content-visibility 0.24s ease-in-out;
+        transition-behavior: allow-discrete;
+      }
+    }
+
+    details.matrix-disclosure::details-content {
+      interpolate-size: allow-keywords;
+      overflow: clip;
+      contain: layout;
+    }
+
+    details.matrix-disclosure:not([open])::details-content {
+      block-size: 0;
+    }
+
+    .matrix-body {
+      padding-top: 10px;
+    }
+
+    .matrix-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .copy-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+      padding: 2px 8px;
+      border-radius: 5px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .copy-btn:hover {
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+    }
+
+    .matrix-box {
+      background: var(--bg-canvas);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 8px 10px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      line-height: 1.7;
       color: #93c5fd;
-      overflow-x: auto;
       font-variant-numeric: tabular-nums;
     }
 
@@ -816,145 +889,145 @@ def export_interactive_html(source_pcd, target_pcd, stages, meta_info, output_pa
       gap: 6px;
     }
 
-    .matrix-t {
-      color: #fdba74;
+    .matrix-t { color: #fdba74; }
+    .matrix-h { color: var(--text-muted); }
+
+    @media (max-width: 1120px) {
+      .brand span, .hint-text { display: none; }
     }
 
-    .matrix-h {
-      color: var(--text-muted);
-    }
-
-    @media (max-width: 1080px) {
-      body { height: auto; overflow: auto; }
+    @media (max-width: 960px) {
+      body { overflow: auto; height: auto; }
+      .topbar { height: auto; padding: 10px 14px; flex-wrap: wrap; }
       .workspace { grid-template-columns: 1fr; }
-      .viewport-card { height: 68vh; }
-      .meta-pills { display: none; }
+      .canvas-pane { height: 64vh; border-right: none; border-bottom: 1px solid var(--border); }
     }
   </style>
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <div class="brand-icon">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 2L2 7l10 5 10-5-10-5z"/>
-          <path d="M2 17l10 5 10-5" stroke="#fb923c"/>
-          <path d="M2 12l10 5 10-5"/>
-        </svg>
-      </div>
-      <div>
-        <div class="brand-title">空间管道点云对接 · 3D 可视化仿真演示</div>
-        <div class="brand-sub">粗对准（PCA + 4方向消歧）→ 精对准（Point-to-Point / Point-to-Plane ICP）</div>
-      </div>
+      <h1>空间管道点云对接</h1>
+      <span>PCA → ICP</span>
     </div>
-    <div class="meta-pills">
-      <span class="pill"><span class="dot blue"></span>标准设计管段：<strong id="metaTargetPts">-</strong> pts</span>
-      <span class="pill"><span class="dot orange"></span>实测扫描点云：<strong id="metaSourcePts">-</strong> pts</span>
-      <span class="pill"><span class="dot purple"></span>高斯测量噪声：<strong id="metaNoise">-</strong></span>
+
+    <nav class="stepper" id="stepperButtons" aria-label="配准流程阶段切换"></nav>
+
+    <div class="playback-controls">
+      <button type="button" class="icon-btn" title="上一阶段 (←)" aria-label="上一阶段" onclick="stepRelative(-1)">‹</button>
+      <button type="button" class="icon-btn" title="下一阶段 (→)" aria-label="下一阶段" onclick="stepRelative(1)">›</button>
+      <button type="button" class="icon-btn" id="playBtn" onclick="toggleAutoPlay()">
+        <span id="playIcon">▶</span>
+        <span id="playText">自动演示</span>
+      </button>
     </div>
   </header>
 
   <main class="workspace">
-    <!-- 左侧 3D 视口 -->
-    <section class="viewport-card">
-      <div class="stepper-bar">
-        <div class="stepper-group" id="stepperButtons"></div>
-        <button class="play-btn" id="playBtn" onclick="toggleAutoPlay()">
-          <span id="playIcon">▶</span>
-          <span id="playText">自动演示</span>
-        </button>
-      </div>
-
+    <!-- 左侧：无遮挡 3D 视口 + 底部极简工程 Dock -->
+    <section class="canvas-pane" aria-label="三维点云交互画布">
       <div id="plot3d"></div>
 
-      <div class="viewport-footer">
-        <div class="hud-bar">
-          <button class="hud-btn on" id="btnToggleTarget" onclick="toggleLayer('target')">
-            <span class="dot blue"></span>目标管道
+      <div class="canvas-dock">
+        <div class="dock-group">
+          <button type="button" class="dock-btn on" id="btnToggleTarget" onclick="toggleLayer('target')">
+            <span class="swatch blue"></span>设计管道 <span class="dock-meta" id="metaTargetPts">-</span>
           </button>
-          <button class="hud-btn on" id="btnToggleSource" onclick="toggleLayer('source')">
-            <span class="dot orange"></span>实测管道
+          <button type="button" class="dock-btn on" id="btnToggleSource" onclick="toggleLayer('source')">
+            <span class="swatch orange"></span>实测管道 <span class="dock-meta" id="metaSourcePts">-</span>
           </button>
-          <button class="hud-btn on" id="btnToggleAxes" onclick="toggleLayer('axes')">
+          <button type="button" class="dock-btn on" id="btnToggleAxes" onclick="toggleLayer('axes')">
             坐标系
           </button>
-          <div class="slider-wrap">
+          <span class="dock-divider" aria-hidden="true"></span>
+          <label class="size-control">
             <span>点径</span>
-            <input type="range" id="sizeSlider" min="1.2" max="5.0" step="0.2" value="2.4" oninput="updatePointSize(this.value)" />
-          </div>
+            <input type="range" id="sizeSlider" min="1.2" max="4.8" step="0.2" value="2.4" oninput="updatePointSize(this.value)" />
+          </label>
         </div>
 
-        <div class="hud-bar">
-          <button class="hud-btn" onclick="setCamera('iso')">等轴测</button>
-          <button class="hud-btn" onclick="setCamera('top')">俯视 XY</button>
-          <button class="hud-btn" onclick="setCamera('front')">正视 XZ</button>
-          <button class="hud-btn" onclick="setCamera('side')">侧视 YZ</button>
-          <span style="padding-left:6px; border-left:1px solid var(--border); color:var(--text-muted);">
-            左键旋转 · 滚轮缩放 · 右键平移
-          </span>
+        <div class="dock-group">
+          <button type="button" class="dock-btn" onclick="setCamera('iso')">等轴测</button>
+          <button type="button" class="dock-btn" onclick="setCamera('top')">XY 俯视</button>
+          <button type="button" class="dock-btn" onclick="setCamera('front')">XZ 正视</button>
+          <button type="button" class="dock-btn" onclick="setCamera('side')">YZ 侧视</button>
+          <span class="dock-divider" aria-hidden="true"></span>
+          <span class="hint-text">←/→ 切阶段 · 拖拽旋转</span>
         </div>
       </div>
     </section>
 
-    <!-- 右侧分析面板 -->
-    <aside class="sidebar">
-      <div class="panel">
-        <div class="panel-header">
-          <span class="panel-label">当前阶段状态</span>
-          <span class="badge" id="statusBadge">-</span>
+    <!-- 右侧：单一表面精密检查器（一屏完整呈现） -->
+    <aside class="inspector" aria-label="配准精度分析面板">
+      <div class="section">
+        <div class="section-head">
+          <span class="section-label">当前阶段</span>
+          <span class="status-tag" id="statusBadge">-</span>
         </div>
         <div class="stage-title" id="stageTitle">-</div>
-        <div class="stage-desc" id="stageDesc">-</div>
+        <p class="stage-desc" id="stageDesc">-</p>
       </div>
 
-      <div class="panel">
-        <div class="panel-header">
-          <span class="panel-label">实时对接精度指标</span>
-          <span style="font-size:11.5px; color:var(--text-muted);" id="fitnessText">重叠率 -</span>
+      <div class="section">
+        <div class="section-head">
+          <span class="section-label">核心误差指标</span>
+          <span class="dock-meta" id="fitnessText">重叠率 -</span>
         </div>
         <div class="kpi-grid">
-          <div class="kpi-card" id="kpiRotCard">
-            <div class="kpi-name">旋转误差 (Rotation)</div>
-            <div class="kpi-val"><span id="kpiRot">-</span><span class="kpi-unit">°</span></div>
+          <div class="kpi-cell">
+            <div class="kpi-name">旋转误差</div>
+            <div class="kpi-val" id="kpiRotWrap"><span id="kpiRot">-</span><span class="kpi-unit">°</span></div>
           </div>
-          <div class="kpi-card" id="kpiTransCard">
-            <div class="kpi-name">平移误差 (Translation)</div>
-            <div class="kpi-val"><span id="kpiTrans">-</span><span class="kpi-unit">mm</span></div>
+          <div class="kpi-cell">
+            <div class="kpi-name">平移误差</div>
+            <div class="kpi-val" id="kpiTransWrap"><span id="kpiTrans">-</span><span class="kpi-unit">mm</span></div>
           </div>
-          <div class="kpi-card" id="kpiRmseCard">
-            <div class="kpi-name">内点均方根误差 (RMSE)</div>
-            <div class="kpi-val"><span id="kpiRmse">-</span><span class="kpi-unit">mm</span></div>
+          <div class="kpi-cell">
+            <div class="kpi-name">内点 RMSE</div>
+            <div class="kpi-val" id="kpiRmseWrap"><span id="kpiRmse">-</span><span class="kpi-unit">mm</span></div>
           </div>
-          <div class="kpi-card" id="kpiTimeCard">
-            <div class="kpi-name">算法耗时 (Runtime)</div>
+          <div class="kpi-cell">
+            <div class="kpi-name">算法耗时</div>
             <div class="kpi-val"><span id="kpiTime">-</span><span class="kpi-unit">ms</span></div>
           </div>
         </div>
       </div>
 
-      <div class="panel">
-        <div class="panel-header">
-          <span class="panel-label">全流程算法对比（点击行可切换视图）</span>
+      <div class="section">
+        <div class="section-head">
+          <span class="section-label">全流程算法对比</span>
+          <span class="dock-meta">点击行切换视图</span>
         </div>
-        <table class="cmp-table">
-          <thead>
-            <tr>
-              <th>阶段 / 算法</th>
-              <th>旋转(°)</th>
-              <th>平移(mm)</th>
-              <th>耗时(ms)</th>
-            </tr>
-          </thead>
-          <tbody id="cmpTableBody"></tbody>
-        </table>
+        <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="cmpTableCaption">
+          <table class="cmp-table">
+            <caption id="cmpTableCaption">管道点云对接各阶段算法误差与耗时对比</caption>
+            <thead>
+              <tr>
+                <th scope="col">阶段 / 算法</th>
+                <th scope="col">旋转(°)</th>
+                <th scope="col">平移(mm)</th>
+                <th scope="col">耗时(ms)</th>
+              </tr>
+            </thead>
+            <tbody id="cmpTableBody"></tbody>
+          </table>
+        </div>
       </div>
 
-      <div class="panel">
-        <div class="panel-header">
-          <span class="panel-label">刚体变换矩阵 T = [ R | t ]</span>
-          <span style="font-size:11px; color:var(--text-muted);">蓝=旋转 R · 橙=平移 t(mm)</span>
-        </div>
-        <div class="matrix-box" id="matrixBox"></div>
+      <div class="section">
+        <details class="matrix-disclosure" id="matrixDetails">
+          <summary>
+            <span class="summary-left">4×4 刚体变换矩阵 T = [ R | t ]</span>
+            <span class="dock-meta">展开查看</span>
+          </summary>
+          <div class="matrix-body">
+            <div class="matrix-toolbar">
+              <span>蓝=旋转 R · 橙=平移 t (mm)</span>
+              <button type="button" class="copy-btn" id="copyMatrixBtn" onclick="copyCurrentMatrix()">复制矩阵</button>
+            </div>
+            <div class="matrix-box" id="matrixBox"></div>
+          </div>
+        </details>
       </div>
     </aside>
   </main>
@@ -968,57 +1041,43 @@ def export_interactive_html(source_pcd, target_pcd, stages, meta_info, output_pa
     let showAxes = true;
     let autoPlayTimer = null;
 
-    // 初始化顶部信息
     document.getElementById("metaTargetPts").textContent = DATA.meta.target_pts.toLocaleString();
-    document.getElementById("metaSourcePts").textContent = DATA.meta.source_pts.toLocaleString();
-    document.getElementById("metaNoise").textContent = DATA.meta.noise_sigma;
+    document.getElementById("metaSourcePts").textContent =
+      DATA.meta.source_pts.toLocaleString() + " · " + DATA.meta.noise_sigma;
 
-    // 构造 3D Traces：
-    // 0: 目标点云 (Target)
-    // 1..N: 各阶段变换后的实测点云 (Source)
-    // N+1, N+2, N+3: 世界坐标系 X(红), Y(绿), Z(蓝)
+    // 构造 3D Traces：0=目标点云，1..N=各阶段源点云，N+1..N+3=世界坐标系
     const traces = [];
-
     traces.push({
       type: "scatter3d",
       mode: "markers",
-      name: "标准设计管道 (Target)",
+      name: "设计管道",
       x: DATA.target.x,
       y: DATA.target.y,
       z: DATA.target.z,
       hoverinfo: "skip",
-      marker: {
-        size: 2.4,
-        color: "#38bdf8",
-        opacity: 0.72
-      }
+      marker: { size: 2.4, color: "#38bdf8", opacity: 0.72 }
     });
 
     DATA.stages.forEach((st, idx) => {
       traces.push({
         type: "scatter3d",
         mode: "markers",
-        name: "实测扫描管道 (" + st.short_label + ")",
+        name: "实测管道",
         x: st.x,
         y: st.y,
         z: st.z,
         visible: idx === 0,
         hoverinfo: "skip",
-        marker: {
-          size: 2.4,
-          color: "#fb923c",
-          opacity: 0.88
-        }
+        marker: { size: 2.4, color: "#fb923c", opacity: 0.88 }
       });
     });
 
     const axisLen = 110;
-    const axisSpecs = [
+    [
       { name: "X轴", x: [0, axisLen], y: [0, 0], z: [0, 0], color: "#ef4444" },
       { name: "Y轴", x: [0, 0], y: [0, axisLen], z: [0, 0], color: "#22c55e" },
       { name: "Z轴", x: [0, 0], y: [0, 0], z: [0, axisLen], color: "#3b82f6" }
-    ];
-    axisSpecs.forEach((ax) => {
+    ].forEach((ax) => {
       traces.push({
         type: "scatter3d",
         mode: "lines",
@@ -1027,14 +1086,14 @@ def export_interactive_html(source_pcd, target_pcd, stages, meta_info, output_pa
         y: ax.y,
         z: ax.z,
         hoverinfo: "name",
-        line: { width: 5, color: ax.color }
+        line: { width: 4, color: ax.color }
       });
     });
 
     const axisStyle = {
-      backgroundcolor: "rgba(15, 23, 42, 0.25)",
-      gridcolor: "rgba(148, 163, 184, 0.13)",
-      zerolinecolor: "rgba(148, 163, 184, 0.28)",
+      backgroundcolor: "rgba(15, 23, 42, 0.22)",
+      gridcolor: "rgba(148, 163, 184, 0.11)",
+      zerolinecolor: "rgba(148, 163, 184, 0.24)",
       showbackground: true,
       tickfont: { color: "#64748b", size: 10 },
       titlefont: { color: "#94a3b8", size: 11 }
@@ -1063,21 +1122,16 @@ def export_interactive_html(source_pcd, target_pcd, stages, meta_info, output_pa
       }
     };
 
-    const plotConfig = {
-      responsive: true,
-      displaylogo: false,
-      modeBarButtonsToRemove: ["toImage", "resetCameraLastSave3d", "orbitRotation", "tableRotation"]
-    };
-
     const plotDiv = document.getElementById("plot3d");
-    Plotly.newPlot(plotDiv, traces, layout, plotConfig);
+    Plotly.newPlot(plotDiv, traces, layout, { responsive: true, displayModeBar: false });
 
-    // 渲染顶部阶段按钮与右侧对比表
+    // 生成顶部阶段按钮与右侧语义化对比表
     const btnWrap = document.getElementById("stepperButtons");
     const tbody = document.getElementById("cmpTableBody");
 
     DATA.stages.forEach((st, idx) => {
       const btn = document.createElement("button");
+      btn.type = "button";
       btn.className = "step-btn";
       btn.id = "stepBtn-" + idx;
       btn.innerHTML = '<span class="step-num">' + st.step + '</span>' + st.short_label;
@@ -1087,10 +1141,15 @@ def export_interactive_html(source_pcd, target_pcd, stages, meta_info, output_pa
       };
       btnWrap.appendChild(btn);
 
+      // 对数映射误差条宽度，直观呈现 180° -> 0.28° -> 0.013° 的数量级收敛
+      const pct = Math.max(4, Math.min(100, (Math.log10(st.rot_val + 0.01) + 2) / 4.26 * 100));
       const tr = document.createElement("tr");
       tr.id = "cmpRow-" + idx;
       tr.innerHTML =
-        '<td><span class="row-tag ' + st.status_type + '"></span>' + st.short_label + '</td>' +
+        '<th scope="row">' +
+          st.step + ' ' + st.short_label +
+          '<span class="err-bar-track"><span class="err-bar-fill ' + st.status_type + '" style="width:' + pct.toFixed(1) + '%"></span></span>' +
+        '</th>' +
         '<td>' + st.rot_err + '</td>' +
         '<td>' + st.trans_err + '</td>' +
         '<td>' + st.time_ms + '</td>';
@@ -1111,50 +1170,38 @@ def export_interactive_html(source_pcd, target_pcd, stages, meta_info, output_pa
       Plotly.restyle(plotDiv, { visible: vis });
     }
 
-    function accentForStatus(type) {
-      if (type === "success") return "var(--accent-green)";
-      if (type === "warn") return "var(--accent-amber)";
-      return "var(--accent-red)";
-    }
-
     function selectStage(idx) {
       currentStage = idx;
       const st = DATA.stages[idx];
 
-      // 更新按钮与表格高亮
       DATA.stages.forEach((item, i) => {
         const b = document.getElementById("stepBtn-" + i);
-        b.classList.remove("active", "is-danger", "is-success");
+        b.classList.remove("active", "is-danger", "is-warn", "is-success");
+        b.setAttribute("aria-current", i === idx ? "step" : "false");
         if (i === idx) {
-          b.classList.add("active");
-          if (item.status_type === "danger") b.classList.add("is-danger");
-          if (item.status_type === "success") b.classList.add("is-success");
+          b.classList.add("active", "is-" + item.status_type);
         }
-        const row = document.getElementById("cmpRow-" + i);
-        row.classList.toggle("active-row", i === idx);
+        document.getElementById("cmpRow-" + i).classList.toggle("active-row", i === idx);
       });
 
-      // 更新说明与状态徽章
       const badge = document.getElementById("statusBadge");
-      badge.className = "badge " + st.status_type;
+      badge.className = "status-tag " + st.status_type;
       badge.textContent = st.status_text;
 
       document.getElementById("stageTitle").textContent = st.title;
       document.getElementById("stageDesc").textContent = st.explain;
-      document.getElementById("fitnessText").textContent = "内点重叠率 " + st.fitness;
+      document.getElementById("fitnessText").textContent = "重叠率 " + st.fitness;
 
-      // 更新 4 个指标卡片
-      const accent = accentForStatus(st.status_type);
       document.getElementById("kpiRot").textContent = st.rot_err;
       document.getElementById("kpiTrans").textContent = st.trans_err;
       document.getElementById("kpiRmse").textContent = st.rmse;
       document.getElementById("kpiTime").textContent = st.time_ms;
-      document.getElementById("kpiRotCard").style.setProperty("--kpi-accent", accent);
-      document.getElementById("kpiTransCard").style.setProperty("--kpi-accent", accent);
-      document.getElementById("kpiRmseCard").style.setProperty("--kpi-accent", accent);
-      document.getElementById("kpiTimeCard").style.setProperty("--kpi-accent", "var(--accent-blue)");
 
-      // 渲染 4x4 矩阵
+      ["kpiRotWrap", "kpiTransWrap"].forEach((id) => {
+        const el = document.getElementById(id);
+        el.className = "kpi-val " + st.status_type;
+      });
+
       const mBox = document.getElementById("matrixBox");
       mBox.innerHTML = st.matrix.map((row, rIdx) => {
         return '<div class="matrix-row">' + row.map((v, cIdx) => {
@@ -1165,6 +1212,12 @@ def export_interactive_html(source_pcd, target_pcd, stages, meta_info, output_pa
       }).join("");
 
       syncVisibility();
+    }
+
+    function stepRelative(delta) {
+      stopAutoPlay();
+      const n = DATA.stages.length;
+      selectStage((currentStage + delta + n) % n);
     }
 
     function toggleLayer(layer) {
@@ -1188,9 +1241,8 @@ def export_interactive_html(source_pcd, target_pcd, stages, meta_info, output_pa
     }
 
     function updatePointSize(val) {
-      const n = DATA.stages.length;
       const idxList = [];
-      for (let i = 0; i <= n; i++) idxList.push(i);
+      for (let i = 0; i <= DATA.stages.length; i++) idxList.push(i);
       Plotly.restyle(plotDiv, { "marker.size": parseFloat(val) }, idxList);
     }
 
@@ -1217,16 +1269,40 @@ def export_interactive_html(source_pcd, target_pcd, stages, meta_info, output_pa
       const btn = document.getElementById("playBtn");
       btn.classList.add("playing");
       document.getElementById("playIcon").textContent = "⏸";
-      document.getElementById("playText").textContent = "暂停演示";
-
-      // 立即切到下一阶段并按 2.2 秒间隔循环展示
+      document.getElementById("playText").textContent = "暂停";
       selectStage((currentStage + 1) % DATA.stages.length);
       autoPlayTimer = setInterval(() => {
         selectStage((currentStage + 1) % DATA.stages.length);
       }, 2200);
     }
 
-    // 初始选中阶段 0
+    function copyCurrentMatrix() {
+      const m = DATA.stages[currentStage].matrix;
+      const text = m.map((r) => r.map((v) => v.toFixed(4)).join("\\t")).join("\\n");
+      if (navigator.clipboard) {
+        navigator.clipboard.writeText(text).then(() => {
+          const btn = document.getElementById("copyMatrixBtn");
+          btn.textContent = "已复制";
+          setTimeout(() => { btn.textContent = "复制矩阵"; }, 1400);
+        });
+      }
+    }
+
+    // 键盘快捷键：左右方向键切换阶段，Space 播放/暂停
+    document.addEventListener("keydown", (e) => {
+      if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        stepRelative(1);
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        stepRelative(-1);
+      } else if (e.key === " ") {
+        e.preventDefault();
+        toggleAutoPlay();
+      }
+    });
+
     selectStage(0);
   </script>
 </body>
@@ -1241,8 +1317,7 @@ def export_interactive_html(source_pcd, target_pcd, stages, meta_info, output_pa
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(html_content)
 
-    print(f"\n[5] 已生成升级版 3D 交互演示网页: {output_path}")
-    print("    可直接双击该 HTML 文件，在浏览器中 360° 拖动、自动播放并对比各阶段精度！")
+    print(f"\n[5] 已生成 v2 精密工作台 3D 交互网页: {output_path}")
 
 
 # ==============================================================================
@@ -1274,10 +1349,9 @@ def main():
     source_pcd = o3d.geometry.PointCloud()
     source_pcd.points = o3d.utility.Vector3dVector(noisy_pts)
 
-    # 施加一个较大的初始偏差：把管道搬走并旋转（真实要把源对齐到目标需要它的逆变换 T_gt）
     T_disturb = make_transform(euler_deg=[35.0, -50.0, 120.0], translation=[180.0, -120.0, 95.0])
     source_pcd.transform(T_disturb)
-    T_gt = np.linalg.inv(T_disturb)  # 标准答案（真值变换）
+    T_gt = np.linalg.inv(T_disturb)
 
     rot0, trans0 = compute_pose_error(np.eye(4), T_gt)
     print(f"[2] 生成实测管道点云（源点云，橙色）: {len(source_pcd.points)} 个点")
@@ -1291,7 +1365,7 @@ def main():
             "步骤 1/3：初始状态（蓝色=设计管道，橙色=歪斜的实测管道）",
         )
 
-    # 对照实验：如果不做 PCA 粗对准，直接跑 ICP 会怎样？
+    # 对照实验：跳过 PCA 直接运行 ICP
     t0 = time.perf_counter()
     reg_no_pca = o3d.pipelines.registration.registration_icp(
         source_pcd,
@@ -1327,10 +1401,9 @@ def main():
             "步骤 2/3：PCA 粗对准后（大方向已摆正，还有少量微差）",
         )
 
-    # 4. 阶段二：ICP 精对准（对比 Point-to-Point 与 Point-to-Plane）
+    # 4. 阶段二：ICP 精对准
     print("\n[4] 执行阶段二：ICP 精对准（基于 PCA 粗对准初值）...")
 
-    # 4a. 点到点 ICP
     t0 = time.perf_counter()
     reg_p2p = o3d.pipelines.registration.registration_icp(
         source_pcd,
@@ -1343,7 +1416,6 @@ def main():
     t_p2p = (time.perf_counter() - t0) * 1000.0
     rot_p2p, trans_p2p = compute_pose_error(reg_p2p.transformation, T_gt)
 
-    # 4b. 点到面 ICP（管道最常用）
     t0 = time.perf_counter()
     reg_p2l = o3d.pipelines.registration.registration_icp(
         source_pcd,
@@ -1356,34 +1428,33 @@ def main():
     t_p2l = (time.perf_counter() - t0) * 1000.0
     rot_p2l, trans_p2l = compute_pose_error(reg_p2l.transformation, T_gt)
 
-    # 打印清晰的结果汇总表
     print("\n" + "=" * 68)
     print(f"{'阶段 / 算法':<24} {'旋转误差(°)':>10} {'平移误差(mm)':>12} {'RMSE(mm)':>10} {'耗时(ms)':>10}")
     print("-" * 68)
     print(f"{'0. 初始歪斜状态':<22} {rot0:>10.2f} {trans0:>12.2f} {'-':>10} {'-':>10}")
-    print(f"{'x. 跳过PCA直接ICP':<22} {rot_nopca:>10.2f} {trans_nopca:>12.2f} {reg_no_pca.inlier_rmse:>10.2f} {'-':>10}")
+    print(f"{'x. 跳过PCA直接ICP':<22} {rot_nopca:>10.2f} {trans_nopca:>12.2f} {reg_no_pca.inlier_rmse:>10.2f} {t_nopca:>10.1f}")
     print(f"{'1. PCA 粗对准':<23} {rot_pca:>10.2f} {trans_pca:>12.2f} {eval_pca.inlier_rmse:>10.2f} {t_pca:>10.1f}")
     print(f"{'2a. PCA + 点到点 ICP':<21} {rot_p2p:>10.3f} {trans_p2p:>12.3f} {reg_p2p.inlier_rmse:>10.3f} {t_p2p:>10.1f}")
     print(f"{'2b. PCA + 点到面 ICP':<21} {rot_p2l:>10.3f} {trans_p2l:>12.3f} {reg_p2l.inlier_rmse:>10.3f} {t_p2l:>10.1f}")
     print("=" * 68)
 
-    # 导出浏览器交互式 3D 网页
     eval_init = o3d.pipelines.registration.evaluate_registration(source_pcd, target_pcd, 15.0, np.eye(4))
     html_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pipe_registration_3d.html")
     stages = [
         {
             "id": "init",
             "step": "01",
-            "short_label": "初始歪斜状态",
+            "short_label": "初始状态",
             "title": "01 · 初始未对准状态",
             "status_text": "严重偏离",
             "status_type": "danger",
             "explain": (
-                "实测扫描管道（橙色）在车间坐标系中带有大角度旋转与百毫米级平移偏差，"
-                "且包含 0.6 mm 高斯测量噪声与 20% 采样缺失，与标准 CAD 设计管道（蓝色）完全错位。"
+                "实测扫描管道（橙色）带大角度旋转与百毫米级平移偏差，叠加 0.6 mm 高斯噪声与 20% 采样缺失，"
+                "与标准 CAD 设计管道（蓝色）完全错位。"
             ),
             "transform": np.eye(4),
             "rot_err": f"{rot0:.2f}",
+            "rot_val": rot0,
             "trans_err": f"{trans0:.1f}",
             "rmse": "—" if eval_init.inlier_rmse == 0 else f"{eval_init.inlier_rmse:.2f}",
             "time_ms": "—",
@@ -1393,15 +1464,16 @@ def main():
             "id": "nopca",
             "step": "02",
             "short_label": "无PCA直接ICP",
-            "title": "02 · 跳过 PCA 直接运行 ICP（对照实验）",
+            "title": "02 · 跳过 PCA 直接运行 ICP（对照）",
             "status_text": "陷入局部最优",
             "status_type": "danger",
             "explain": (
-                "不经粗对准直接运行 ICP 时，由于初始角度相差超过 110°，最近点匹配大面积错配，"
-                "导致算法把管道倒扣卡死在近 180° 翻转的局部极小值上，直观证明了粗对准的必要性。"
+                "初始偏差超 110° 时直接跑 ICP 会引发大面积最近点错配，管道被倒扣卡死在近 180° 翻转的局部极小值上，"
+                "证明粗对准不可或缺。"
             ),
             "transform": reg_no_pca.transformation,
             "rot_err": f"{rot_nopca:.2f}",
+            "rot_val": rot_nopca,
             "trans_err": f"{trans_nopca:.1f}",
             "rmse": f"{reg_no_pca.inlier_rmse:.2f}",
             "time_ms": f"{t_nopca:.1f}",
@@ -1410,16 +1482,17 @@ def main():
         {
             "id": "pca",
             "step": "03",
-            "short_label": "PCA 粗对准",
-            "title": "03 · PCA 粗对准（含 4 方向符号消歧）",
+            "short_label": "PCA粗对准",
+            "title": "03 · PCA 粗对准（含 4 方向消歧）",
             "status_text": "粗对齐完成",
             "status_type": "warn",
             "explain": (
-                "提取双方点云的质心与三维主轴骨架，并遍历 4 组右手系正交符号组合消除 180° 翻转歧义。"
-                "仅耗时十几毫秒即把误差从 114°/236 mm 压缩到 1°、1 mm 级别，成功送入 ICP 收敛域。"
+                "提取双方质心与三维主轴，遍历 4 组右手系正交符号消除 180° 翻转歧义，"
+                "十余毫秒内将误差压至 1°、1 mm 级，成功送入 ICP 收敛域。"
             ),
             "transform": T_pca,
             "rot_err": f"{rot_pca:.2f}",
+            "rot_val": rot_pca,
             "trans_err": f"{trans_pca:.2f}",
             "rmse": f"{eval_pca.inlier_rmse:.2f}",
             "time_ms": f"{t_pca:.1f}",
@@ -1428,16 +1501,17 @@ def main():
         {
             "id": "p2p",
             "step": "04",
-            "short_label": "点到点 ICP",
-            "title": "04 · PCA + Point-to-Point ICP 精对准",
+            "short_label": "点到点ICP",
+            "title": "04 · PCA + Point-to-Point ICP",
             "status_text": "精对齐收敛",
             "status_type": "success",
             "explain": (
-                "在 PCA 初值基础上迭代最小化源点到目标最近点的欧氏距离平方和。"
-                "旋转误差降至 0.01° 以内，平移误差达到 0.02 mm 级，两端法兰与弯头完全贴合。"
+                "在 PCA 初值上迭代最小化对应点欧氏距离平方和，旋转误差降至 0.01° 以内、"
+                "平移误差达 0.02 mm 级，弯头与法兰端面完全贴合。"
             ),
             "transform": reg_p2p.transformation,
             "rot_err": f"{rot_p2p:.3f}",
+            "rot_val": rot_p2p,
             "trans_err": f"{trans_p2p:.3f}",
             "rmse": f"{reg_p2p.inlier_rmse:.3f}",
             "time_ms": f"{t_p2p:.1f}",
@@ -1446,16 +1520,17 @@ def main():
         {
             "id": "p2l",
             "step": "05",
-            "short_label": "点到面 ICP",
-            "title": "05 · PCA + Point-to-Plane ICP 精对准（推荐）",
+            "short_label": "点到面ICP",
+            "title": "05 · PCA + Point-to-Plane ICP（推荐）",
             "status_text": "推荐最优方案",
             "status_type": "success",
             "explain": (
-                "利用目标管道表面法向量，最小化源点到目标局部切平面的投影距离。"
-                "允许点云沿管壁光滑滑移，同时依靠弯头与法兰端面锁定轴向，收敛更快、适合工程大点云。"
+                "借助目标管壁法向量最小化点到切平面距离，径向贴合快、依赖弯头与法兰锁死轴向，"
+                "同等亚毫米精度下迭代速度更快。"
             ),
             "transform": reg_p2l.transformation,
             "rot_err": f"{rot_p2l:.3f}",
+            "rot_val": rot_p2l,
             "trans_err": f"{trans_p2l:.3f}",
             "rmse": f"{reg_p2l.inlier_rmse:.3f}",
             "time_ms": f"{t_p2l:.1f}",
@@ -1465,7 +1540,7 @@ def main():
     meta_info = {
         "target_pts": len(target_pcd.points),
         "source_pts": len(source_pcd.points),
-        "noise_sigma": "σ = 0.6 mm",
+        "noise_sigma": "σ=0.6mm",
     }
     export_interactive_html(source_pcd, target_pcd, stages, meta_info, html_path)
 
